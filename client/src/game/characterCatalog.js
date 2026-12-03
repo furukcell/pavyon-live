@@ -1,4 +1,4 @@
-const SKIN = ['#f0c9a8','#e8bd9b','#d6a17e','#c88d6d','#b97855','#986447'];
+export const SKIN_TONES = ['#f0c9a8','#e8bd9b','#d6a17e','#c88d6d','#b97855','#986447'];
 const HAIR = ['#211b22','#38251e','#6c4930','#171820','#7b5a3c','#a57a4d','#4b3030'];
 const MALE_CUTS = ['short','fade','curly','side-part','wavy'];
 const FEMALE_CUTS = ['long','bob','wavy','ponytail','curly'];
@@ -22,7 +22,7 @@ function makeVariant(gender,index){
     id:`${gender}-${String(index+1).padStart(3,'0')}`,
     gender,
     outfit,
-    skin:SKIN[(index*5+(gender==='female'?2:0))%SKIN.length],
+    skin:SKIN_TONES[(index*5+(gender==='female'?2:0))%SKIN_TONES.length],
     hair:HAIR[(index*3+(gender==='female'?1:0))%HAIR.length],
     haircut:(gender==='female'?FEMALE_CUTS:MALE_CUTS)[index%(gender==='female'?FEMALE_CUTS:MALE_CUTS).length],
     height:.92+((index*11)%9)*.02,

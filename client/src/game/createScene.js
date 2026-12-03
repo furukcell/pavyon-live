@@ -5,6 +5,8 @@ import { getCustomerAppearanceByIndex } from './characterCatalog.js';
 import { createWaiterQueue, createWaiterServiceLedger, createWaiterServiceManager, createInteractionReservationManager } from './waiterQueue.js';
 import { disposeSceneResources } from './disposeSceneResources.js';
 import { cleanupCustomerExit } from './customerExitLifecycle.js';
+import { resolveVisualQuality } from './visualQuality.js';
+import { applyRendererLook, createEnvironment, createTextureSet, upgradeStaticScene, enhanceCharacter, enhanceGltfModel, createPostFX } from './visuals.js';
 
 const characterAssetLoader = new GLTFLoader();
 const characterAssetCache = new Map();
@@ -38,6 +40,7 @@ function attachRiggedCharacter(actor, role, variant) {
     model.scale.setScalar(scale);
     model.position.y = -bounds.min.y * scale;
     model.traverse(node => { if (node.isMesh) { node.castShadow = true; node.receiveShadow = true; } });
+    enhanceGltfModel(model);
     actor.add(model);
     actor.children.forEach(child => { if (child !== model && !child.userData.cameraPickTarget) child.visible = false; });
     const mixer = new THREE.AnimationMixer(model);
@@ -92,7 +95,8 @@ export function createGame(canvas) {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, window.innerWidth < 700 ? 1 : 1.5));
   renderer.shadowMap.enabled = window.innerWidth >= 700;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  let quality = resolveVisualQuality({ width: window.innerWidth, actorCount: 0, search: window.location.search });
+  applyRendererLook(renderer, quality.tone);
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color('#160d18');
@@ -101,9 +105,19 @@ export function createGame(canvas) {
   camera.position.set(0, 22, 25);
   camera.lookAt(0, 0, 0);
 
-  scene.add(new THREE.HemisphereLight('#ffd9c4', '#291329', 2));
+  // Procedural environment lighting now supplies part of the ambient light, so the flat hemisphere fill is lowered.
+  const environmentTarget = createEnvironment(renderer, scene, .5);
+  scene.add(new THREE.HemisphereLight('#ffd9c4', '#291329', 1.25));
   const key = new THREE.DirectionalLight('#ffe2bd', 2.2);
-  key.position.set(-7, 14, 8); key.castShadow = window.innerWidth >= 700; key.shadow.mapSize.set(window.innerWidth < 700 ? 512 : 1024, window.innerWidth < 700 ? 512 : 1024); scene.add(key);
+  key.position.set(-7, 14, 8); key.castShadow = window.innerWidth >= 700; key.shadow.mapSize.set(window.innerWidth < 700 ? 512 : quality.shadowMapSize, window.innerWidth < 700 ? 512 : quality.shadowMapSize); scene.add(key);
+  // The default shadow frustum only covered a 10x10 patch; fit it to the whole 26x22 room.
+  Object.assign(key.shadow.camera, { left: -15, right: 15, top: 13, bottom: -13, near: 2, far: 45 });
+  key.shadow.camera.updateProjectionMatrix();
+  key.shadow.bias = -.0004; key.shadow.normalBias = .035; key.shadow.radius = 3;
+  // Rim + camera-side fill separate people from the dark background and soften the key's harsh falloff.
+  const rimLight = new THREE.DirectionalLight('#ff8fbd', 1.5); rimLight.position.set(-8, 7, -13); scene.add(rimLight);
+  const rimLightGold = new THREE.DirectionalLight('#ffcf8a', 1.1); rimLightGold.position.set(9, 6, -12); scene.add(rimLightGold);
+  const fillLight = new THREE.DirectionalLight('#ffd7c0', .55); fillLight.position.set(3, 10, 20); scene.add(fillLight);
   const redGlow = new THREE.PointLight('#e33368', 35, 22); redGlow.position.set(-6,4,-3); scene.add(redGlow);
   const goldGlow = new THREE.PointLight('#ffc66d', 28, 20); goldGlow.position.set(7,4,2); scene.add(goldGlow);
   const vipLights=[];
@@ -324,6 +338,8 @@ export function createGame(canvas) {
     const sconce=new THREE.PointLight('#e9b978',2.2,4);sconce.position.set(side*1.6,2.65,9.95);scene.add(sconce);
   }
   box('entry-threshold',0,.045,9.95,3.1,.07,.9,'#a77a4c',.58);
+  const roomTextures=createTextureSet();
+  upgradeStaticScene(scene,roomTextures);
   const actorGroup=new THREE.Group();scene.add(actorGroup);
   const actors=new Map();
   let customerSequence=0;
@@ -806,7 +822,7 @@ export function createGame(canvas) {
     cameraPickTarget.position.y=.98;
     cameraPickTarget.userData.cameraPickTarget=group;
     group.add(cameraPickTarget);
-    actorGroup.add(group);actors.set(id,group);attachRiggedCharacter(group,role,variant);return group;
+    enhanceCharacter(group,{lite:liteCustomer||!quality.detailedCharacters});actorGroup.add(group);actors.set(id,group);attachRiggedCharacter(group,role,variant);return group;
   }
   // Navigation stays within the playable floor footprint.
   const ROOM_BOUNDS={minX:-12.3,maxX:12.3,minZ:-10.3,maxZ:10.3};
@@ -1168,20 +1184,36 @@ export function createGame(canvas) {
   }
 
   const clock=new THREE.Clock();
+  let postFX=null;
   function updateCrowdQuality(){
-    const mobile=(canvas.clientWidth||window.innerWidth)<700;
-    const crowded=actors.size>30;
-    const pixelRatio=Math.min(window.devicePixelRatio||1,mobile||crowded?1:1.5);
+    const width=canvas.clientWidth||window.innerWidth;
+    quality=resolveVisualQuality({width,actorCount:actors.size,search:window.location.search});
+    const pixelRatio=Math.min(window.devicePixelRatio||1,quality.maxPixelRatio);
     if(renderer.getPixelRatio()!==pixelRatio)renderer.setPixelRatio(pixelRatio);
-    const shadows=!mobile&&!crowded;
-    if(renderer.shadowMap.enabled!==shadows)renderer.shadowMap.enabled=shadows;
-    key.castShadow=shadows;
+    if(renderer.shadowMap.enabled!==quality.shadows)renderer.shadowMap.enabled=quality.shadows;
+    key.castShadow=quality.shadows;
+    if(key.shadow.mapSize.x!==quality.shadowMapSize){key.shadow.mapSize.set(quality.shadowMapSize,quality.shadowMapSize);key.shadow.map?.dispose();key.shadow.map=null;}
+    syncPostFX(width,canvas.clientHeight||window.innerHeight);
+  }
+  // Post-processing exists only while the current tier allows it; mobile and fx=0 render straight to the canvas.
+  let postFXSize='';
+  function syncPostFX(width,height){
+    const pr=renderer.getPixelRatio();
+    if(quality.postFx&&!postFX){postFX=createPostFX(renderer,scene,camera,{width,height,pixelRatio:pr,bloomStrength:quality.bloomStrength});postFXSize=`${width}x${height}@${pr}`;}
+    else if(!quality.postFx&&postFX){postFX.dispose();postFX=null;postFXSize='';}
+    else if(postFX){
+      const size=`${width}x${height}@${pr}`;
+      // Resizing reallocates every render target, so only do it when something actually changed.
+      if(size!==postFXSize){postFX.setSize(width,height,pr);postFXSize=size;}
+      postFX.setBloom(quality.bloomStrength);
+    }
   }
   function resize(){
     const width=canvas.clientWidth||window.innerWidth,height=canvas.clientHeight||window.innerHeight;
     const mobile=width<700;
     updateCrowdQuality();
     renderer.setSize(width,height,false);camera.aspect=width/height;
+    syncPostFX(width,height);
     // Keep the room overview on resize; selected-character framing is updated smoothly each frame.
     camera.fov=width<700?48:43;
     if(!followedActor)cameraDistance=width<700?31:27;
@@ -1529,7 +1561,7 @@ export function createGame(canvas) {
       }
     });
     updateCamera(dt);
-    renderer.render(scene,camera);
+    if(postFX)postFX.render(dt,time);else renderer.render(scene,camera);
   }
   tick();
   return {
@@ -1614,6 +1646,6 @@ export function createGame(canvas) {
     show:id=>animateActor(id,'stage'),
     getTableStatus:()=>tableStates.map(table=>({id:table.id,occupied:table.occupied,capacity:table.seats.length})),
     setLikes:value=>{redGlow.intensity=35+Math.min(value,500)*.08;goldGlow.intensity=28+Math.min(value,500)*.04;},
-    dispose:()=>{if(disposed)return;disposed=true;cancelAnimationFrame(raf);observer.disconnect();waiterServices.dispose();interactionReservations.clear();disposeSceneResources(scene);renderer.renderLists.dispose();renderer.dispose();}
+    dispose:()=>{if(disposed)return;disposed=true;cancelAnimationFrame(raf);observer.disconnect();waiterServices.dispose();interactionReservations.clear();disposeSceneResources(scene);postFX?.dispose();postFX=null;environmentTarget.dispose();renderer.renderLists.dispose();renderer.dispose();}
   };
 }
