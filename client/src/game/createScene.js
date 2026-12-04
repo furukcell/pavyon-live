@@ -6,7 +6,8 @@ import { createWaiterQueue, createWaiterServiceLedger, createWaiterServiceManage
 import { disposeSceneResources } from './disposeSceneResources.js';
 import { cleanupCustomerExit } from './customerExitLifecycle.js';
 import { resolveVisualQuality } from './visualQuality.js';
-import { applyRendererLook, createEnvironment, createTextureSet, upgradeStaticScene, enhanceCharacter, enhanceGltfModel, createPostFX } from './visuals.js';
+import { createHumanModel } from './humanModel.js';
+import { applyRendererLook, createEnvironment, createTextureSet, upgradeStaticScene, enhanceGltfModel, createPostFX } from './visuals.js';
 
 const characterAssetLoader = new GLTFLoader();
 const characterAssetCache = new Map();
@@ -22,14 +23,37 @@ function getCharacterAsset(url) {
   if (!characterAssetCache.has(url)) characterAssetCache.set(url, new Promise((resolve, reject) => characterAssetLoader.load(url, resolve, undefined, reject)));
   return characterAssetCache.get(url);
 }
+// Code-generated people (no external files). Real GLB models can still be tried with ?models=glb.
+const KONS_OUTFITS = ['#a92f59', '#692b62', '#bd7544', '#345e77', '#8d3b45', '#75539a', '#b08a36', '#3f786a', '#934c70', '#5c4a37'];
+const KONS_LIPS = ['#b3243f', '#a0203a', '#c2385a', '#8f1f3a'];
+const EYE_COLORS = ['#4a3220', '#3a2a1c', '#5a4630', '#2f4a3a', '#3a4a5a'];
+const HAIR_STYLE_MAP = { 'side-part': 'short', curly: 'curly', wavy: 'wavy' };
+function buildProceduralAsset(role, variant) {
+  const appearance = getCustomerAppearanceByIndex(role === 'kons' ? variant * 2 + 1 : variant);
+  const male = role === 'waiter' || role === 'musician';
+  const gender = male ? 'male' : appearance.gender;
+  let hairStyle = appearance.haircut;
+  if (male && !['short', 'fade', 'curly'].includes(hairStyle)) hairStyle = variant % 2 ? 'fade' : 'short';
+  if (gender === 'male' && hairStyle === 'curly') hairStyle = 'curlyShort';
+  hairStyle = HAIR_STYLE_MAP[hairStyle] && gender === 'female' ? HAIR_STYLE_MAP[hairStyle] : hairStyle;
+  const human = createHumanModel({
+    role, gender, variant,
+    skin: appearance.skin, hairColor: appearance.hair, hairStyle, eyeColor: EYE_COLORS[variant % EYE_COLORS.length],
+    outfitColor: role === 'kons' ? KONS_OUTFITS[variant % KONS_OUTFITS.length] : appearance.outfit,
+    lips: KONS_LIPS[variant % KONS_LIPS.length], accent: '#d6a65d',
+    build: role === 'kons' ? 0.97 : Math.min(1.06, Math.max(0.94, appearance.build))
+  });
+  return { scene: human.root, animations: human.clips, procedural: true };
+}
 function attachRiggedCharacter(actor, role, variant) {
   const female = role === 'customer' && getCustomerAppearanceByIndex(variant).gender === 'female';
   const key = role === 'customer' ? (female ? 'customerFemale' : 'customerMale') : role;
   const url = CHARACTER_ASSETS[key];
-  if (!url) return;
-  getCharacterAsset(url).then(gltf => {
+  const useGlb = /[?&]models=glb\b/.test(window.location.search);
+  const source = useGlb && url ? getCharacterAsset(url) : Promise.resolve(buildProceduralAsset(role, variant));
+  source.then(gltf => {
     if (!actor.parent) return;
-    const model = cloneSkinned(gltf.scene);
+    const model = gltf.procedural ? gltf.scene : cloneSkinned(gltf.scene);
     model.name = 'rigged-character-model';
     model.updateMatrixWorld(true);
     const bounds = new THREE.Box3().setFromObject(model);
@@ -40,7 +64,7 @@ function attachRiggedCharacter(actor, role, variant) {
     model.scale.setScalar(scale);
     model.position.y = -bounds.min.y * scale;
     model.traverse(node => { if (node.isMesh) { node.castShadow = true; node.receiveShadow = true; } });
-    enhanceGltfModel(model);
+    if (!gltf.procedural) enhanceGltfModel(model);
     actor.add(model);
     actor.children.forEach(child => { if (child !== model && !child.userData.cameraPickTarget) child.visible = false; });
     const mixer = new THREE.AnimationMixer(model);
@@ -822,7 +846,7 @@ export function createGame(canvas) {
     cameraPickTarget.position.y=.98;
     cameraPickTarget.userData.cameraPickTarget=group;
     group.add(cameraPickTarget);
-    enhanceCharacter(group,{lite:liteCustomer||!quality.detailedCharacters});actorGroup.add(group);actors.set(id,group);attachRiggedCharacter(group,role,variant);return group;
+    actorGroup.add(group);actors.set(id,group);attachRiggedCharacter(group,role,variant);return group;
   }
   // Navigation stays within the playable floor footprint.
   const ROOM_BOUNDS={minX:-12.3,maxX:12.3,minZ:-10.3,maxZ:10.3};
@@ -1306,7 +1330,8 @@ export function createGame(canvas) {
         }
       }
       if(actor.userData.playRiggedAnimation){
-        const state = walking ? 'Walk' : (actor.userData.motion === 'dance' || actor.userData.motion === 'stage' ? 'Special' : 'Idle');
+        const motionNow = actor.userData.motion;
+        const state = walking ? 'Walk' : (motionNow === 'dance' || motionNow === 'stage' ? 'Special' : (motionNow === 'seated' || motionNow === 'sitting-down' ? 'Sit' : 'Idle'));
         actor.userData.playRiggedAnimation(state);
       }
       if(actor.userData.role==='kons'){
